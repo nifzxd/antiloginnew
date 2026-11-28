@@ -107,6 +107,7 @@ STEP_TIMEOUT_SECONDS = 900
 ACCOUNTS_PER_PAGE = 10
 OTP_SESSION_SWEEP_DELAY_SECONDS = 4
 ADD_COOLDOWN_SECONDS = 180
+AUTO_CLEANUP_RECONNECT_FAILURES = 3
 UI_CACHE_TTL_SECONDS = 1800
 INVALID_SESSION_ERRORS = (AuthKeyError, UserDeactivatedError, UserDeactivatedBanError)
 
@@ -616,7 +617,7 @@ class SessionManager:
         record = AccountRecord(
             phone=phone,
             session_str=client.session.save(),
-            anti_login=False,
+            anti_login=True,
             owner_id=owner_id,
         )
         try:
@@ -689,6 +690,9 @@ class SessionManager:
         owner_id = record.owner_id if record else "Unknown"
 
         removed = await self.database.remove(phone)
+        self._reconnect_locks.pop(phone, None)
+        self._reconnect_delays.pop(phone, None)
+        self._reconnect_failures.pop(phone, None)
         if removed:
             audit_logger.info(
                 "account_removed phone=%s logged_out=%s", phone, logged_out
@@ -734,27 +738,54 @@ class SessionManager:
         audit_logger.info("baseline_reset phone=%s ok=%s", phone, ok)
         return ok
 
-    async def notify_problematic_account(self, phone: str, reason: str):
+    async def auto_cleanup_account(
+        self, phone: str, reason: str, failures: int, owner_id: Optional[int] = None
+    ):
+        self.clients.pop(phone, None)
+        self._reconnect_delays.pop(phone, None)
+        self._reconnect_failures.pop(phone, None)
+        self._reconnect_locks.pop(phone, None)
+
+        if owner_id is None:
+            rec = await self.database.get(phone)
+            owner_id = rec.owner_id if rec else None
+
+        removed = await self.database.remove(phone)
+        if removed:
+            audit_logger.warning(
+                "account_auto_cleaned phone=%s owner=%s failures=%d reason=%r",
+                phone,
+                owner_id,
+                failures,
+                reason,
+            )
+            logger.warning(
+                "Auto-cleaned broken account %s after %d failed reconnect(s): %s",
+                phone,
+                failures,
+                reason,
+            )
+
+        owner_line = f"Owner: <code>{owner_id}</code>\n" if owner_id is not None else ""
         admin_text = (
-            "⚠️ <b>Account Health Warning</b>\n"
+            "🧹 <b>Account Auto-Cleaned Up</b>\n"
             f"Account: <code>{html.escape(phone)}</code>\n"
-            f"Status: Failed to reconnect 3 times in a row.\n"
-            f"Reason: <code>{html.escape(reason)}</code>\n\n"
-            f"Action needed: Check the logs or ask the user to re-login."
+            f"{owner_line}"
+            f"Status: Removed after {failures} failed reconnects in a row.\n"
+            f"Reason: <code>{html.escape(reason)}</code>"
         )
         await _broadcast_to_admins(self.bot_app, self.config, admin_text)
 
-        record = await self.database.get(phone)
-        if record and record.owner_id and record.owner_id not in self.config.admin_ids:
+        if self.bot_app and owner_id and owner_id not in self.config.admin_ids:
             user_text = (
-                "⚠️ <b>Account Connection Issue</b>\n\n"
-                f"We detected that your account <code>{html.escape(phone)}</code> is having trouble staying connected to our system.\n\n"
-                "This usually happens if your session was terminated by Telegram or if your internet connection is unstable.\n\n"
-                "Please check your account on your Telegram app. If it was logged out, please re-add it to the bot."
+                "🧹 <b>Account Removed (Reconnect Failed)</b>\n\n"
+                f"Your account <code>{html.escape(phone)}</code> was automatically removed after failing to reconnect {failures} times in a row.\n\n"
+                f"<b>Last error:</b> <code>{html.escape(reason)}</code>\n\n"
+                "Please check your account and re-add it to the bot if needed."
             )
             with suppress(Exception):
                 await self.bot_app.bot.send_message(
-                    record.owner_id, user_text, parse_mode=ParseMode.HTML
+                    owner_id, user_text, parse_mode=ParseMode.HTML
                 )
 
     async def reconnect(self, phone: str) -> bool:
@@ -839,13 +870,16 @@ class SessionManager:
                 fails = self._reconnect_failures.get(phone, 0) + 1
                 self._reconnect_failures[phone] = fails
 
-                if fails == 3:
+                if fails >= AUTO_CLEANUP_RECONNECT_FAILURES:
+                    self._reconnect_failures.pop(phone, None)
+                    owner = record.owner_id if record else None
                     self.track(
                         asyncio.create_task(
-                            self.notify_problematic_account(phone, str(e))
+                            self.auto_cleanup_account(
+                                phone, str(e), fails, owner_id=owner
+                            )
                         )
                     )
-                    self._reconnect_failures[phone] = 0
 
                 return False
 
@@ -1308,6 +1342,7 @@ user_sessions: dict = {}
 _add_cooldown: dict[int, float] = {}
 _redeem_attempts: dict[int, list[float]] = {}
 _pending_lic_gen: dict[int, dict] = {}
+_user_locks: dict[int, asyncio.Lock] = {}
 
 
 # ============================================================================
@@ -3180,6 +3215,14 @@ async def user_session_sweeper(bot):
             else:
                 _redeem_attempts.pop(uid, None)
 
+        for uid in list(_add_cooldown.keys()):
+            if now - _add_cooldown[uid] >= ADD_COOLDOWN_SECONDS:
+                _add_cooldown.pop(uid, None)
+
+        for uid in list(_user_locks.keys()):
+            if not _user_locks[uid].locked() and uid not in user_sessions:
+                _user_locks.pop(uid, None)
+
         if _session_manager:
             cutoff = time.monotonic() - UI_CACHE_TTL_SECONDS
             _session_manager._ui_sessions = {
@@ -3244,6 +3287,16 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if step == "wait_phone":
+        if text.startswith("+id"):
+            await render(
+                context,
+                chat_id,
+                message_id,
+                "❌ Invalid format. Use <code>+&lt;country code&gt;&lt;number&gt;</code>, digits only.",
+                cancel_keyboard(),
+            )
+            return
+        text = normalize_phone(text)
         if not PHONE_REGEX.match(text) or text.startswith("+id"):
             await render(
                 context,
@@ -3403,7 +3456,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context,
                 chat_id,
                 message_id,
-                "❌ Send a whole number (1-3650).",
+                "❌ Send a whole number (1-100).",
                 [[InlineKeyboardButton("❌ Cancel", callback_data="lic_mgr")]],
             )
             return
@@ -3631,27 +3684,31 @@ async def finish_add_account(context, chat_id, message_id, user_id, phone, clien
         )
         return
 
-    qerr = await _check_license_quota(user_id)
-    if qerr:
-        with suppress(Exception):
-            await client(functions.auth.LogOutRequest())
-        with suppress(Exception):
-            await client.disconnect()
-        user_sessions.pop(user_id, None)
-        await render(
-            context,
-            chat_id,
-            message_id,
-            f"❌ {html.escape(qerr)}",
-            [[InlineKeyboardButton("🔙 Menu", callback_data="menu")]],
-        )
-        return
+    lock = _user_locks.setdefault(user_id, asyncio.Lock())
+    async with lock:
+        qerr = await _check_license_quota(user_id)
+        if qerr:
+            with suppress(Exception):
+                await client(functions.auth.LogOutRequest())
+            with suppress(Exception):
+                await client.disconnect()
+            user_sessions.pop(user_id, None)
+            await render(
+                context,
+                chat_id,
+                message_id,
+                f"❌ {html.escape(qerr)}",
+                [[InlineKeyboardButton("🔙 Menu", callback_data="menu")]],
+            )
+            return
 
-    try:
-        success = await _session_manager.add_account(phone, client, owner_id=user_id)
-    except Exception as e:
-        logger.error("finish_add_account: add_account failed for %s: %s", phone, e)
-        success = False
+        try:
+            success = await _session_manager.add_account(
+                phone, client, owner_id=user_id
+            )
+        except Exception as e:
+            logger.error("finish_add_account: add_account failed for %s: %s", phone, e)
+            success = False
 
     user_sessions.pop(user_id, None)
 
@@ -4427,26 +4484,68 @@ async def license_expiry_watcher(bot_app, config: Config, license_db: LicenseDat
                 if rec.status == LICENSE_STATUS_REVOKED or rec.is_lifetime():
                     continue
                 if not rec.is_expired(now):
+                    # Send a reminder 1x when the remaining time is <= 24 hours (and has never been reminded)
+                    if (
+                        rec.owner_id
+                        and rec.expires_at
+                        and not getattr(rec, "expiry_notified_at", None)
+                    ):
+                        try:
+                            rem_secs = (
+                                datetime.fromisoformat(rec.expires_at) - now
+                            ).total_seconds()
+                            if 0 < rem_secs <= 86400:
+                                rec.expiry_notified_at = f"warn:{now.isoformat()}"
+                                rec.touch()
+                                await license_db.update(rec)
+                                remind_kb = InlineKeyboardMarkup(
+                                    [
+                                        [
+                                            InlineKeyboardButton(
+                                                "👨‍💻 Renew License",
+                                                url="https://t.me/nifzz",
+                                            )
+                                        ]
+                                    ]
+                                )
+                                with suppress(Exception):
+                                    await bot_app.bot.send_message(
+                                        rec.owner_id,
+                                        f"⏳ <b>License Expiring Soon</b>\n\n"
+                                        f"Key: <code>{html.escape(rec.key_preview)}</code>\n"
+                                        f"Remaining: <b>{_license_remaining_text(rec)}</b>\n\n"
+                                        f"Please renew before expiration so your protected accounts are not automatically logged out.",
+                                        parse_mode=ParseMode.HTML,
+                                        reply_markup=remind_kb,
+                                    )
+                        except Exception as e:
+                            logger.debug("Expiry reminder check failed: %s", e)
                     continue
 
                 # Cleanup is checked on every pass, independently of the
                 # one-time notification marker. This makes it retry-safe if
                 # the process stops midway through expiry handling.
                 if rec.owner_id and _session_manager is not None:
-                    removed = await _session_manager.remove_owner_accounts(rec.owner_id)
-                    if removed:
-                        audit_logger.info(
-                            "expired_license_accounts_cleaned owner=%s count=%d",
-                            rec.owner_id,
-                            removed,
+                    current_lic = await get_user_license(rec.owner_id)
+                    if not current_lic or not current_lic.is_usable(now):
+                        removed = await _session_manager.remove_owner_accounts(
+                            rec.owner_id
                         )
+                        if removed:
+                            audit_logger.info(
+                                "expired_license_accounts_cleaned owner=%s count=%d",
+                                rec.owner_id,
+                                removed,
+                            )
 
                 if rec.status != LICENSE_STATUS_EXPIRED:
                     rec.status = LICENSE_STATUS_EXPIRED
                     rec.touch()
                     await license_db.update(rec)
 
-                if rec.expiry_notified_at:
+                if rec.expiry_notified_at and not str(
+                    rec.expiry_notified_at
+                ).startswith("warn:"):
                     continue
 
                 rec.expiry_notified_at = now.isoformat()
@@ -4585,7 +4684,9 @@ def main():
     bot_app.add_handler(CommandHandler("cancel", cancel_command))
     bot_app.add_handler(CallbackQueryHandler(button_callback))
     bot_app.add_handler(
-        MessageHandler((filters.TEXT | filters.CONTACT) & ~filters.COMMAND, message_handler)
+        MessageHandler(
+            (filters.TEXT | filters.CONTACT) & ~filters.COMMAND, message_handler
+        )
     )
     bot_app.add_error_handler(error_handler)
 
