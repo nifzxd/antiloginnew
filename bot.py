@@ -109,7 +109,16 @@ OTP_SESSION_SWEEP_DELAY_SECONDS = 4
 ADD_COOLDOWN_SECONDS = 180
 AUTO_CLEANUP_RECONNECT_FAILURES = 3
 UI_CACHE_TTL_SECONDS = 1800
-INVALID_SESSION_ERRORS = (AuthKeyError, UserDeactivatedError, UserDeactivatedBanError)
+class SessionInvalidatedError(Exception):
+    pass
+
+
+INVALID_SESSION_ERRORS = (
+    AuthKeyError,
+    UserDeactivatedError,
+    UserDeactivatedBanError,
+    SessionInvalidatedError,
+)
 
 
 def _extract_otp_code(text: str) -> Optional[str]:
@@ -566,10 +575,10 @@ class SessionManager:
         try:
             await client.connect()
             if not await client.is_user_authorized():
-                raise AuthKeyError("session no longer authorized")
+                raise SessionInvalidatedError("session no longer authorized")
             me = await client.get_me()
             if me is None:
-                raise AuthKeyError("get_me returned None — session likely invalid")
+                raise SessionInvalidatedError("get_me returned None — session likely invalid")
             self.clients[phone] = client
             try:
                 self._setup_otp_guard(phone, client)
@@ -823,10 +832,10 @@ class SessionManager:
             try:
                 await client.connect()
                 if not await client.is_user_authorized():
-                    raise AuthKeyError("session no longer authorized")
+                    raise SessionInvalidatedError("session no longer authorized")
                 me = await client.get_me()
                 if me is None:
-                    raise AuthKeyError("get_me returned None — session likely invalid")
+                    raise SessionInvalidatedError("get_me returned None — session likely invalid")
                 self.clients[phone] = client
                 try:
                     self._setup_otp_guard(phone, client)
@@ -911,7 +920,7 @@ class SessionManager:
         if client and client.is_connected():
             try:
                 if not await client.is_user_authorized():
-                    raise AuthKeyError("session no longer authorized")
+                    raise SessionInvalidatedError("session no longer authorized")
                 with suppress(Exception):
                     await self.check_sessions(phone, source="health_check")
                 return
