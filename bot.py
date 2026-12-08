@@ -4081,6 +4081,25 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context,
                 chat_id,
                 message_id,
+                "⚠️ <b>Important Notice Before Adding Account</b>\n\n"
+                "• <b>New Logins Blocked:</b> Existing active sessions are trusted automatically, "
+                "but any <b>new login</b> on other devices will be terminated and OTP codes invalidated while Anti-Login is active.\n"
+                "• <b>Keep Bot Session Active:</b> Do not terminate the bot's session from Telegram's "
+                "<i>Active Sessions</i> menu, or protection will stop immediately.\n"
+                "• <b>License Expiration:</b> If your license expires and is not renewed, connected accounts "
+                "will be automatically logged out from the bot.\n\n"
+                "Do you understand and want to continue?",
+                [
+                    [InlineKeyboardButton("✅ I Understand, Continue", callback_data="add_acc_confirm")],
+                    [InlineKeyboardButton("🔙 Back", callback_data="menu")],
+                ],
+            )
+
+        elif data == "add_acc_confirm":
+            await render(
+                context,
+                chat_id,
+                message_id,
                 "Choose an account addition method:",
                 add_method_keyboard(),
             )
