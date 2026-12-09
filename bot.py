@@ -412,7 +412,7 @@ class SessionManager:
         self.config = config
         self.database = database
         self.clients: dict[str, TelegramClient] = {}
-        self.tasks: list[asyncio.Task] = []
+        self.tasks: set[asyncio.Task] = set()
         self.bot_app: Optional[Application] = None
         self._reconnect_delays: dict[str, float] = {}
         self._reconnect_locks: dict[str, asyncio.Lock] = {}
@@ -525,8 +525,8 @@ class SessionManager:
         return removed
 
     def track(self, task: asyncio.Task):
-        self.tasks[:] = [t for t in self.tasks if not t.done()]
-        self.tasks.append(task)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
 
     async def load_all(self):
         rejected = await self.database.load()
@@ -597,6 +597,9 @@ class SessionManager:
             with suppress(Exception):
                 await client.disconnect()
             self.clients.pop(phone, None)
+            self._reconnect_locks.pop(phone, None)
+            self._reconnect_delays.pop(phone, None)
+            self._reconnect_failures.pop(phone, None)
             owner = record.owner_id if record else None
             await self.database.remove(phone)
             await notify_admins_session_removed(
@@ -659,64 +662,106 @@ class SessionManager:
         return True
 
     async def remove_account(self, phone: str) -> bool:
-        client = self.clients.get(phone)
-        logged_out = False
-        if client:
-            for attempt in range(3):
+        lock = self._reconnect_locks.setdefault(phone, asyncio.Lock())
+        async with lock:
+            record = await self.database.get(phone)
+            if not record:
+                self.clients.pop(phone, None)
+                self._reconnect_locks.pop(phone, None)
+                self._reconnect_delays.pop(phone, None)
+                self._reconnect_failures.pop(phone, None)
+                return False
+
+            owner_id = record.owner_id if record.owner_id is not None else "Unknown"
+            client = self.clients.get(phone)
+
+            if client is None:
                 try:
-                    await client(functions.auth.LogOutRequest())
-                    logged_out = True
-                    audit_logger.info(
-                        "account_logout phone=%s attempt=%d", phone, attempt + 1
+                    client = TelegramClient(
+                        StringSession(record.session_str),
+                        self.config.api_id,
+                        self.config.api_hash,
                     )
-                    break
+                    await client.connect()
+                except INVALID_SESSION_ERRORS:
+                    client = None
                 except Exception as e:
-                    if attempt < 2:
-                        logger.info(
-                            "Logout retry for %s (attempt %d): %s",
-                            phone,
-                            attempt + 2,
-                            e,
-                        )
-                        await asyncio.sleep(2**attempt)
-                        continue
-                    logger.error("Logout FAILED for %s after retries: %s", phone, e)
+                    logger.error("Cannot connect %s for logout: %s", phone, e)
+                    if client:
+                        with suppress(Exception):
+                            await client.disconnect()
                     await _broadcast_to_admins(
                         self.bot_app,
                         self.config,
                         f"⚠️ <b>Logout fail</b> for <code>{html.escape(phone)}</code>.\n"
-                        f"Session may still be active on Telegram. Try <b>Remove Account</b> again later.",
+                        f"Could not connect to Telegram to log out.",
                     )
-                    with suppress(Exception):
-                        await client.disconnect()
                     return False
-            self.clients.pop(phone, None)
-            with suppress(Exception):
-                await client.disconnect()
 
-        # Get the record first to find the owner_id before deleting
-        record = await self.database.get(phone)
-        owner_id = record.owner_id if record else "Unknown"
+            logged_out = False
+            if client is None:
+                logged_out = True
+            else:
+                try:
+                    for attempt in range(3):
+                        try:
+                            if not client.is_connected():
+                                await client.connect()
+                            if await client.is_user_authorized():
+                                await client(functions.auth.LogOutRequest())
+                            logged_out = True
+                            audit_logger.info(
+                                "account_logout phone=%s attempt=%d", phone, attempt + 1
+                            )
+                            break
+                        except INVALID_SESSION_ERRORS:
+                            logged_out = True
+                            break
+                        except Exception as e:
+                            if attempt < 2:
+                                logger.info(
+                                    "Logout retry for %s (attempt %d): %s",
+                                    phone,
+                                    attempt + 2,
+                                    e,
+                                )
+                                await asyncio.sleep(2**attempt)
+                                continue
+                            logger.error("Logout FAILED for %s after retries: %s", phone, e)
+                            await _broadcast_to_admins(
+                                self.bot_app,
+                                self.config,
+                                f"⚠️ <b>Logout fail</b> for <code>{html.escape(phone)}</code>.\n"
+                                f"Session may still be active on Telegram. Try <b>Remove Account</b> again later.",
+                            )
+                            self.clients.pop(phone, None)
+                            with suppress(Exception):
+                                await client.disconnect()
+                            return False
+                finally:
+                    self.clients.pop(phone, None)
+                    if client:
+                        with suppress(Exception):
+                            await client.disconnect()
 
-        removed = await self.database.remove(phone)
-        self._reconnect_locks.pop(phone, None)
-        self._reconnect_delays.pop(phone, None)
-        self._reconnect_failures.pop(phone, None)
-        if removed:
-            audit_logger.info(
-                "account_removed phone=%s logged_out=%s", phone, logged_out
-            )
-            logger.info("Removed account %s (logged_out=%s,)", phone, logged_out)
+            removed = await self.database.remove(phone)
+            self._reconnect_locks.pop(phone, None)
+            self._reconnect_delays.pop(phone, None)
+            self._reconnect_failures.pop(phone, None)
+            if removed:
+                audit_logger.info(
+                    "account_removed phone=%s logged_out=%s", phone, logged_out
+                )
+                logger.info("Removed account %s (logged_out=%s)", phone, logged_out)
 
-            # Send notification to Admin
-            admin_text = (
-                "🗑 <b>Account Removed</b>\n"
-                f"User ID: <code>{owner_id}</code>\n"
-                f"Phone: <code>{html.escape(phone)}</code>"
-            )
-            await _broadcast_to_admins(self.bot_app, self.config, admin_text)
+                admin_text = (
+                    "🗑 <b>Account Removed</b>\n"
+                    f"User ID: <code>{owner_id}</code>\n"
+                    f"Phone: <code>{html.escape(phone)}</code>"
+                )
+                await _broadcast_to_admins(self.bot_app, self.config, admin_text)
 
-        return removed
+            return removed
 
     async def toggle_anti_login(self, phone: str) -> bool:
         def _toggle(r: AccountRecord):
@@ -859,6 +904,9 @@ class SessionManager:
                 with suppress(Exception):
                     await client.disconnect()
                 self.clients.pop(phone, None)
+                self._reconnect_locks.pop(phone, None)
+                self._reconnect_delays.pop(phone, None)
+                self._reconnect_failures.pop(phone, None)
                 owner = record.owner_id if record else None
                 await self.database.remove(phone)
                 await notify_admins_session_removed(
@@ -931,6 +979,9 @@ class SessionManager:
                 with suppress(Exception):
                     await client.disconnect()
                 self.clients.pop(phone, None)
+                self._reconnect_locks.pop(phone, None)
+                self._reconnect_delays.pop(phone, None)
+                self._reconnect_failures.pop(phone, None)
                 owner = record.owner_id if record else None
                 await self.database.remove(phone)
                 await notify_admins_session_removed(
@@ -1122,29 +1173,23 @@ class SessionManager:
 
         try:
             result = await client(functions.account.GetAuthorizationsRequest())
+        except INVALID_SESSION_ERRORS as e:
+            logger.error(
+                "Session for %s is dead during auth fetch (%s). Removing.", phone, e
+            )
+            with suppress(Exception):
+                await client.disconnect()
+            self.clients.pop(phone, None)
+            self._reconnect_locks.pop(phone, None)
+            self._reconnect_delays.pop(phone, None)
+            self._reconnect_failures.pop(phone, None)
+            owner = record.owner_id if record else None
+            await self.database.remove(phone)
+            await notify_admins_session_removed(
+                self.bot_app, self.config, phone, str(e), owner
+            )
+            return []
         except Exception as e:
-            err_str = str(e).lower()
-
-            # If session is dead/unregistered, remove it immediately and alert
-            if (
-                "not registered" in err_str
-                or "authorized" in err_str
-                or "authkey" in err_str
-            ):
-                logger.error(
-                    "Session for %s is dead during auth fetch (%s). Removing.", phone, e
-                )
-                with suppress(Exception):
-                    await client.disconnect()
-                self.clients.pop(phone, None)
-                owner = record.owner_id if record else None
-                await self.database.remove(phone)
-                await notify_admins_session_removed(
-                    self.bot_app, self.config, phone, str(e), owner
-                )
-                return []
-
-            # Otherwise, just log the error
             logger.error("Failed to fetch authorizations for %s: %s", phone, e)
             return []
 
@@ -1199,10 +1244,8 @@ class SessionManager:
         try:
             if hasattr(self, "database") and hasattr(self.database, "client"):
                 await self.database.client.close()
-            if _license_db and hasattr(_license_db, "client"):
-                await _license_db.client.close()
         except Exception as e:
-            logger.debug(f"Failed to close MongoDB connection cleanly: {e}")
+            logger.debug(f"Failed to close AccountDatabase MongoDB cleanly: {e}")
 
         logger.info("All account connections closed and MongoDB disconnected.")
 
@@ -1352,6 +1395,7 @@ _add_cooldown: dict[int, float] = {}
 _redeem_attempts: dict[int, list[float]] = {}
 _pending_lic_gen: dict[int, dict] = {}
 _user_locks: dict[int, asyncio.Lock] = {}
+_redeem_locks: dict[str, asyncio.Lock] = {}
 
 
 # ============================================================================
@@ -2646,7 +2690,7 @@ async def license_revoke_confirm(context, chat_id, message_id, short):
         chat_id,
         message_id,
         f"⚠️ Revoke <code>{html.escape(rec.key_preview)}</code>?\n\n"
-        f"User will lose access. Accounts remain but cannot be accessed.",
+        f"User will lose access and all connected accounts will be logged out.",
         [
             [
                 InlineKeyboardButton(
@@ -2674,6 +2718,15 @@ async def license_revoke_execute(context, chat_id, message_id, short, admin_id):
     rec.touch()
     await _license_db.update(rec)
     audit_logger.info("license_revoked key=%s by=%d", rec.key_preview, admin_id)
+    removed_count = 0
+    if rec.owner_id and _session_manager is not None:
+        removed_count = await _session_manager.remove_owner_accounts(rec.owner_id)
+        if removed_count:
+            audit_logger.info(
+                "revoked_license_accounts_cleaned owner=%s count=%d",
+                rec.owner_id,
+                removed_count,
+            )
     if rec.owner_id:
         await _notify_license_event(
             _session_manager.bot_app,
@@ -2681,10 +2734,15 @@ async def license_revoke_execute(context, chat_id, message_id, short, admin_id):
             rec.owner_id,
             f"🚫 <b>License Revoked</b>\n\n"
             f"Key: <code>{html.escape(rec.key_preview)}</code>\n\n"
-            f"Your access to the bot has been terminated. Contact admin.",
+            f"Your access to the bot has been terminated and connected accounts have been logged out. Contact admin.",
         )
+    banner_msg = (
+        f"✅ Revoked ({removed_count} account(s) logged out).\n\n"
+        if removed_count
+        else "✅ Revoked.\n\n"
+    )
     await license_detail_view(
-        context, chat_id, message_id, short, banner="✅ Revoked.\n\n"
+        context, chat_id, message_id, short, banner=banner_msg
     )
 
 
@@ -2800,34 +2858,40 @@ async def _do_redeem(context, user_id: int, chat_id: int, normalized: str):
         await reply(limit_msg, _redeem_cancel_kb())
         return
 
-    if await get_user_license(user_id):
-        await reply(
-            "⚠️ You already have a license. Contact admin for reset.",
-            _redeem_cancel_kb(),
-        )
-        return
+    key_lock = _redeem_locks.setdefault(normalized, asyncio.Lock())
+    try:
+        async with key_lock:
+            if await get_user_license(user_id):
+                await reply(
+                    "⚠️ You already have a license. Contact admin for reset.",
+                    _redeem_cancel_kb(),
+                )
+                return
 
-    rec = await _license_db.find_by_plaintext(normalized)
-    if rec is None:
-        _bump_redeem_fail(user_id)
-        await reply("❌ Key not found.", _redeem_cancel_kb())
-        return
-    if rec.owner_id is not None:
-        _bump_redeem_fail(user_id)
-        await reply("❌ Key already redeemed by another user.", _redeem_cancel_kb())
-        return
-    if not rec.is_usable():
-        _bump_redeem_fail(user_id)
-        st = {"revoked": "revoked", "expired": "expired"}.get(
-            rec.effective_status(), "invalid"
-        )
-        await reply(f"❌ Key {st}.", _redeem_cancel_kb())
-        return
+            rec = await _license_db.find_by_plaintext(normalized)
+            if rec is None:
+                _bump_redeem_fail(user_id)
+                await reply("❌ Key not found.", _redeem_cancel_kb())
+                return
+            if rec.owner_id is not None:
+                _bump_redeem_fail(user_id)
+                await reply("❌ Key already redeemed by another user.", _redeem_cancel_kb())
+                return
+            if not rec.is_usable():
+                _bump_redeem_fail(user_id)
+                st = {"revoked": "revoked", "expired": "expired"}.get(
+                    rec.effective_status(), "invalid"
+                )
+                await reply(f"❌ Key {st}.", _redeem_cancel_kb())
+                return
 
-    rec.owner_id = user_id
-    rec.redeemed_at = _utcnow().isoformat()
-    rec.touch()
-    await _license_db.update(rec)
+            rec.owner_id = user_id
+            rec.redeemed_at = _utcnow().isoformat()
+            rec.touch()
+            await _license_db.update(rec)
+    finally:
+        if not key_lock.locked():
+            _redeem_locks.pop(normalized, None)
     _clear_redeem_fails(user_id)
     audit_logger.info("license_redeemed key=%s owner=%d", rec.key_preview, user_id)
 
@@ -3030,6 +3094,7 @@ async def start_qr_login(context, chat_id, message_id, user_id):
         )
         return
 
+    _add_cooldown[user_id] = time.monotonic()
     user_sessions[user_id] = _new_session(
         chat_id,
         message_id,
@@ -3268,10 +3333,15 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = session["chat_id"]
     message_id = session["control_msg_id"]
 
+    msg_deleted = False
     with suppress(Exception):
         await context.bot.delete_message(chat_id, update.message.message_id)
+        msg_deleted = True
 
     step = session["step"]
+
+    if step == "wait_qr":
+        return
 
     if step == "wait_phone" and contact is not None:
         if contact.user_id is not None and contact.user_id != user_id:
@@ -3654,11 +3724,12 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context, chat_id, message_id, user_id, phone, client
             )
         except PasswordHashInvalidError:
+            warn = "" if msg_deleted else "\n⚠️ <i>Could not delete your message — please delete it manually.</i>"
             await render(
                 context,
                 chat_id,
                 message_id,
-                "❌ Incorrect password. Please try again:",
+                f"❌ Incorrect password. Please try again:{warn}",
                 cancel_keyboard(),
             )
         except Exception as e:
@@ -3873,7 +3944,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await _safe_answer(query)
 
-    try:
+    user_lock = _user_locks.setdefault(user_id, asyncio.Lock())
+    if user_lock.locked():
+        return
+
+    async with user_lock:
+      try:
         await reset_user_flow(context, user_id)
         user_sessions[user_id] = _new_session(chat_id, message_id)
 
@@ -4495,7 +4571,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context, chat_id, message_id, data[len("lic_del_") :]
             )
 
-    finally:
+      finally:
         await _safe_answer(query)
 
 
@@ -4509,7 +4585,21 @@ async def license_expiry_watcher(bot_app, config: Config, license_db: LicenseDat
         try:
             now = _utcnow()
             for rec in list((await license_db.all()).values()):
-                if rec.status == LICENSE_STATUS_REVOKED or rec.is_lifetime():
+                if rec.status == LICENSE_STATUS_REVOKED:
+                    if rec.owner_id and _session_manager is not None:
+                        current_lic = await get_user_license(rec.owner_id)
+                        if not current_lic or not current_lic.is_usable(now):
+                            removed = await _session_manager.remove_owner_accounts(
+                                rec.owner_id
+                            )
+                            if removed:
+                                audit_logger.info(
+                                    "revoked_license_accounts_cleaned owner=%s count=%d",
+                                    rec.owner_id,
+                                    removed,
+                                )
+                    continue
+                if rec.is_lifetime():
                     continue
                 if not rec.is_expired(now):
                     # Send a reminder 1x when the remaining time is <= 24 hours (and has never been reminded)
@@ -4661,6 +4751,9 @@ def make_post_init(session_manager: SessionManager):
 def make_post_shutdown(session_manager: SessionManager):
     async def post_shutdown(application: Application):
         await session_manager.shutdown()
+        if _license_db and hasattr(_license_db, "client"):
+            with suppress(Exception):
+                await _license_db.client.close()
 
     return post_shutdown
 
