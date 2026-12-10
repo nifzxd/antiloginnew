@@ -1363,6 +1363,7 @@ async def notify_admins_session_removed(
         "authorized" in reason_lower
         or "authkey" in reason_lower
         or "revoked" in reason_lower
+        or "not registered" in reason_lower
     )
 
     # 1. Text for Admin
@@ -2122,7 +2123,7 @@ DURATION_MULTI_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
 
 
 def _parse_duration_input(raw: str) -> Optional[tuple[timedelta, str]]:
-    """Parse string like '30s', '15m', '2h', '7d', '1d 12h', or plain numbers '7' (hari)."""
+    """Parse strings like '30s', '15m', '2h', '7d', '1d 12h', or plain numbers '7' (days)."""
     text = (raw or "").strip().lower()
     if not text:
         return None
@@ -4557,7 +4558,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             ok = await _session_manager.reset_baseline(phone)
             banner = (
-                "✅ Baseline in-reset.\n\n" if ok else "❌ Reset baseline failed.\n\n"
+                "✅ Baseline has been reset.\n\n" if ok else "❌ Reset baseline failed.\n\n"
             )
             await account_detail_view(
                 context, chat_id, message_id, user_id, phone, banner=banner
