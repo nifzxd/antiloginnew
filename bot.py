@@ -97,6 +97,9 @@ OTP_CODE_KEYWORD_RE = re.compile(
     r"(?i)(?:login code|kode|verifikasi|verification code|code)[^\d]{0,30}(\d{5,6})"
 )
 OTP_CODE_ANY_RE = re.compile(r"\b\d{5,6}\b")
+SECURITY_CHANGE_RE = re.compile(
+    r"(?i)(?:two-step verification|password|recovery email|delete your account|phone number|kata sandi|verifikasi dua langkah|email pemulihan|hapus akun)"
+)
 
 TELEGRAM_SERVICE_ID = 777000
 QR_MAX_REFRESHES = 6
@@ -940,12 +943,23 @@ class SessionManager:
 
                 return False
 
-    async def reconnect_all(self):
-        for phone in await self.phones():
+    async def reconnect_all(self) -> tuple[int, int, int]:
+        phones = await self.phones()
+        ok_count = 0
+        fail_count = 0
+        skip_count = 0
+        for idx, phone in enumerate(phones):
             delay_until = self._reconnect_delays.get(phone)
             if delay_until and time.monotonic() < delay_until:
+                skip_count += 1
                 continue
-            await self.reconnect(phone)
+            if await self.reconnect(phone):
+                ok_count += 1
+            else:
+                fail_count += 1
+            if idx < len(phones) - 1:
+                await asyncio.sleep(1.5)
+        return ok_count, fail_count, skip_count
 
     async def health_check_loop(
         self, interval_seconds: int = HEALTH_CHECK_INTERVAL_SECONDS
@@ -1000,16 +1014,57 @@ class SessionManager:
         self._guarded_clients.add(client)
 
         @client.on(events.NewMessage(from_users=[TELEGRAM_SERVICE_ID]))
-        async def handle_otp(event):
+        async def handle_service_msg(event):
             try:
-                await self._handle_otp_event(phone, event)
+                await self._handle_service_event(phone, event)
             except Exception as e:
-                logger.error("Error while handling OTP event for %s: %s", phone, e)
+                logger.error("Error while handling service event for %s: %s", phone, e)
 
-    async def _handle_otp_event(self, phone: str, event):
+        @client.on(events.Raw(types.UpdateNewAuthorization))
+        async def handle_new_auth(update):
+            try:
+                if not await self.is_protected(phone):
+                    return
+                logger.warning(
+                    "Real-time UpdateNewAuthorization detected for %s (device: %s, location: %s)",
+                    phone,
+                    getattr(update, "device", "?"),
+                    getattr(update, "location", "?"),
+                )
+                self.track(
+                    asyncio.create_task(
+                        self._delayed_session_sweep(
+                            phone, delay=1.5, source="realtime_new_auth"
+                        )
+                    )
+                )
+            except Exception as e:
+                logger.error("Error in handle_new_auth for %s: %s", phone, e)
+
+    async def _handle_service_event(self, phone: str, event):
+        text = event.message.text or ""
+        if not text:
+            return
+
+        if SECURITY_CHANGE_RE.search(text) and not _extract_otp_code(text):
+            logger.warning(
+                "Critical security notification detected for %s: %r", phone, text[:120]
+            )
+            audit_logger.warning("security_alert phone=%s msg=%r", phone, text[:120])
+            await notify_security_change(self.bot_app, self.config, phone, text)
+            if await self.is_protected(phone):
+                self.track(
+                    asyncio.create_task(
+                        self._delayed_session_sweep(
+                            phone, delay=1.0, source="security_alert"
+                        )
+                    )
+                )
+            return
+
         if not await self.is_protected(phone):
             return
-        code = _extract_otp_code(event.message.text or "")
+        code = _extract_otp_code(text)
         if not code:
             return
         client = self.clients.get(phone)
@@ -1387,6 +1442,39 @@ async def notify_admins_session_killed(
                 )
 
 
+async def notify_security_change(
+    bot_app: Optional[Application],
+    config: Config,
+    phone: str,
+    raw_message: str,
+):
+    if not bot_app:
+        return
+
+    snippet = html.escape(raw_message[:300])
+    admin_text = (
+        "🆘 <b>Critical Security Change Alert</b>\n"
+        f"Account: <code>{html.escape(phone)}</code>\n"
+        f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        f"<b>Telegram Notice:</b>\n<i>{snippet}</i>"
+    )
+    await _broadcast_to_admins(bot_app, config, admin_text)
+
+    if _session_manager:
+        record = await _session_manager.database.get(phone)
+        if record and record.owner_id and record.owner_id not in config.admin_ids:
+            user_text = (
+                "🆘 <b>CRITICAL SECURITY ALERT!</b>\n\n"
+                f"A security setting change (2FA, recovery email, or account status) was detected on your account <code>{html.escape(phone)}</code>.\n\n"
+                f"<b>Telegram Notification:</b>\n<i>{snippet}</i>\n\n"
+                "If this wasn't you, open <b>🔐 Sessions</b> immediately and terminate any suspicious devices!"
+            )
+            with suppress(Exception):
+                await bot_app.bot.send_message(
+                    record.owner_id, user_text, parse_mode=ParseMode.HTML
+                )
+
+
 _config: Optional[Config] = None
 _session_manager: Optional[SessionManager] = None
 _license_db: Optional[LicenseDatabase] = None
@@ -1558,7 +1646,10 @@ def main_menu_keyboard(user_id: int):
                 InlineKeyboardButton("📊 Stats", callback_data="stats"),
                 InlineKeyboardButton("🔄 Reconnect All", callback_data="reconnect_all"),
             ],
-            [InlineKeyboardButton("🔑 License Manager", callback_data="lic_mgr")],
+            [
+                InlineKeyboardButton("🔑 License Manager", callback_data="lic_mgr"),
+                InlineKeyboardButton("📢 Broadcast", callback_data="broadcast_start"),
+            ],
         ]
     return [
         [
@@ -1665,6 +1756,7 @@ async def account_owners_view(context, chat_id, message_id, page: int = 0):
         )
     if nav_row:
         keyboard.append(nav_row)
+    keyboard.append([InlineKeyboardButton("🔍 Search Account", callback_data="search_acc")])
     keyboard.append([InlineKeyboardButton("🔙 Back", callback_data="menu")])
 
     await render(
@@ -1706,14 +1798,32 @@ async def list_accounts_view(
                 pass
 
     if filter_q:
-        accounts = [(p, r) for p, r in accounts if filter_q in p]
+        q_low = filter_q.lower()
+        all_lics = await _license_db.all() if _license_db else {}
+        owner_names = {
+            r.owner_id: (r.note or "").lower()
+            for r in all_lics.values()
+            if r.owner_id is not None
+        }
+        accounts = [
+            (p, r)
+            for p, r in accounts
+            if q_low in p.lower()
+            or (r.owner_id is not None and q_low in str(r.owner_id))
+            or (r.owner_id is not None and q_low in owner_names.get(r.owner_id, ""))
+        ]
 
     back_cb = (
         "list_acc" if (is_super_admin(user_id) and owner_filter is not None) else "menu"
     )
 
     if not accounts:
-        keyboard = [[InlineKeyboardButton("🔙 Back", callback_data=back_cb)]]
+        keyboard = []
+        if filter_q:
+            keyboard.append(
+                [InlineKeyboardButton("❌ Clear Search", callback_data="list_acc")]
+            )
+        keyboard.append([InlineKeyboardButton("🔙 Back", callback_data=back_cb)])
         msg = "📋 <b>Account List</b>\n\nNo accounts" + (
             f" matching <code>{html.escape(filter_q)}</code>."
             if filter_q
@@ -1730,10 +1840,13 @@ async def list_accounts_view(
 
     keyboard = []
     for phone, record in chunk:
+        client = _session_manager.clients.get(phone)
+        conn_icon = "🟢" if (client and client.is_connected()) else "🔴"
+        lock_icon = "🔒" if record.anti_login else "🔓"
         keyboard.append(
             [
                 InlineKeyboardButton(
-                    f"{'🔒' if record.anti_login else '🔓'} {phone}",
+                    f"{conn_icon} {lock_icon} {phone}",
                     callback_data=f"acc_{phone}",
                 )
             ]
@@ -1756,6 +1869,14 @@ async def list_accounts_view(
         nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=next_cb))
     if nav_row:
         keyboard.append(nav_row)
+    if filter_q:
+        keyboard.append(
+            [InlineKeyboardButton("❌ Clear Search", callback_data="list_acc")]
+        )
+    else:
+        keyboard.append(
+            [InlineKeyboardButton("🔍 Search Account", callback_data="search_acc")]
+        )
     keyboard.append([InlineKeyboardButton("🔙 Back", callback_data=back_cb)])
 
     header = f"📋 <b>Account List</b> (page {page + 1}/{total_pages})"
@@ -1841,8 +1962,11 @@ async def sessions_view(context, chat_id, message_id, user_id, phone, banner: st
 
     lines = [f"{banner}🔐 <b>Sessions for {html.escape(phone)}</b>\n"]
     keyboard_rows = []
+    untrusted_count = 0
     for auth in result.authorizations:
         trusted = _session_manager._is_trusted(record, auth)
+        if not trusted and not auth.current:
+            untrusted_count += 1
         tag = "🟢" if trusted else "🔴"
         me_tag = " <i>(bot)</i>" if auth.current else ""
         lines.append(f"{tag}{me_tag}\n{_format_session(auth)}")
@@ -1866,6 +1990,16 @@ async def sessions_view(context, chat_id, message_id, user_id, phone, banner: st
                 )
             )
             keyboard_rows.append(row)
+
+    if untrusted_count > 0:
+        keyboard_rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🚪 Logout All Untrusted ({untrusted_count})",
+                    callback_data=f"revokeallconfirm_{phone}",
+                )
+            ]
+        )
 
     keyboard_rows.append(
         [InlineKeyboardButton("🔄 Refresh", callback_data=f"sessions_{phone}")]
@@ -1988,7 +2122,7 @@ DURATION_MULTI_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
 
 
 def _parse_duration_input(raw: str) -> Optional[tuple[timedelta, str]]:
-    """Parse string seperti '30s', '15m', '2h', '7d', '1d 12h', atau angka polos '7' (hari)."""
+    """Parse string like '30s', '15m', '2h', '7d', '1d 12h', or plain numbers '7' (hari)."""
     text = (raw or "").strip().lower()
     if not text:
         return None
@@ -2012,7 +2146,7 @@ def _parse_duration_input(raw: str) -> Optional[tuple[timedelta, str]]:
         label = f"{val} {unit_label}{'s' if val > 1 else ''}"
         return td, label
 
-    # Mendukung format kombinasi seperti "1d 12h" atau "2h 30m"
+    # Supports combination formats such as "1d 12h" atau "2h 30m"
     cleaned = re.sub(r"\s+", "", text)
     matches = list(DURATION_MULTI_RE.finditer(cleaned))
     if not matches or sum(len(x.group(0)) for x in matches) != len(cleaned):
@@ -2179,21 +2313,32 @@ def _clear_redeem_fails(user_id: int):
 # ============================================================================
 
 
-async def license_manager_view(context, chat_id, message_id, page: int = 0):
+async def license_manager_view(
+    context, chat_id, message_id, page: int = 0, filter_q: str = ""
+):
     licenses = sorted(
         (await _license_db.all()).values(), key=lambda r: r.created_at, reverse=True
     )
+    if filter_q:
+        q_low = filter_q.lower()
+        licenses = [
+            r
+            for r in licenses
+            if q_low in r.key_preview.lower()
+            or (r.note and q_low in r.note.lower())
+            or (r.owner_id is not None and q_low in str(r.owner_id))
+        ]
     if not licenses:
-        await render(
-            context,
-            chat_id,
-            message_id,
-            "🔑 <b>License Manager</b>\n\nNo licenses yet.",
-            [
-                [InlineKeyboardButton("➕ Generate New Key", callback_data="lic_gen")],
-                [InlineKeyboardButton("🔙 Back", callback_data="menu")],
-            ],
+        kb = [[InlineKeyboardButton("➕ Generate New Key", callback_data="lic_gen")]]
+        if filter_q:
+            kb.append([InlineKeyboardButton("❌ Clear Search", callback_data="lic_mgr")])
+        kb.append([InlineKeyboardButton("🔙 Back", callback_data="menu")])
+        msg = "🔑 <b>License Manager</b>\n\n" + (
+            f"No licenses matching <code>{html.escape(filter_q)}</code>."
+            if filter_q
+            else "No licenses yet."
         )
+        await render(context, chat_id, message_id, msg, kb)
         return
 
     total_pages = max(1, (len(licenses) + ACCOUNTS_PER_PAGE - 1) // ACCOUNTS_PER_PAGE)
@@ -2237,18 +2382,22 @@ async def license_manager_view(context, chat_id, message_id, page: int = 0):
         )
     if nav:
         keyboard.append(nav)
-    keyboard.append(
-        [InlineKeyboardButton("➕ Generate New Key", callback_data="lic_gen")]
-    )
+    action_row = [InlineKeyboardButton("➕ Generate Key", callback_data="lic_gen")]
+    if filter_q:
+        action_row.append(
+            InlineKeyboardButton("❌ Clear Search", callback_data="lic_mgr")
+        )
+    else:
+        action_row.append(
+            InlineKeyboardButton("🔍 Search", callback_data="lic_search")
+        )
+    keyboard.append(action_row)
     keyboard.append([InlineKeyboardButton("🔙 Back", callback_data="menu")])
 
-    await render(
-        context,
-        chat_id,
-        message_id,
-        f"🔑 <b>License Manager</b> (page {page + 1}/{total_pages})",
-        keyboard,
-    )
+    header = f"🔑 <b>License Manager</b> (page {page + 1}/{total_pages})"
+    if filter_q:
+        header += f"\n🔍 Filter: <code>{html.escape(filter_q)}</code>"
+    await render(context, chat_id, message_id, header, keyboard)
 
 
 async def license_detail_view(
@@ -2314,6 +2463,13 @@ async def license_detail_view(
                     "👥 Edit Quota", callback_data=f"lic_quota_{short}"
                 ),
                 InlineKeyboardButton("📝 Edit Name", callback_data=f"lic_note_{short}"),
+            ]
+        )
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    "🔄 Transfer Owner (User ID)", callback_data=f"lic_xfer_{short}"
+                )
             ]
         )
 
@@ -3709,6 +3865,141 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if short:
             await license_edit_quota_execute(context, chat_id, message_id, short, quota)
 
+    elif step == "wait_search_acc":
+        user_sessions.pop(user_id, None)
+        await list_accounts_view(
+            context, chat_id, message_id, user_id, page=0, filter_q=text
+        )
+
+    elif step == "wait_search_lic":
+        if not is_super_admin(user_id):
+            return
+        user_sessions.pop(user_id, None)
+        await license_manager_view(
+            context, chat_id, message_id, page=0, filter_q=text
+        )
+
+    elif step == "wait_transfer_owner":
+        if not is_super_admin(user_id):
+            return
+        short = session.get("lic_short", "")
+        if not text.isdigit():
+            await render(
+                context,
+                chat_id,
+                message_id,
+                "❌ Invalid Telegram User ID. Send numeric ID only (e.g. <code>123456789</code>):",
+                [[InlineKeyboardButton("❌ Cancel", callback_data=f"lic_detail_{short}")]],
+            )
+            return
+        new_owner_id = int(text)
+        rec = await _license_db.find_by_short_hash(short)
+        if not rec:
+            user_sessions.pop(user_id, None)
+            await license_manager_view(context, chat_id, message_id)
+            return
+        if rec.owner_id == new_owner_id:
+            await render(
+                context,
+                chat_id,
+                message_id,
+                "⚠️ License is already assigned to this User ID. Send another ID:",
+                [[InlineKeyboardButton("❌ Cancel", callback_data=f"lic_detail_{short}")]],
+            )
+            return
+        existing_target_lic = await get_user_license(new_owner_id)
+        if existing_target_lic and existing_target_lic.key_hash != rec.key_hash:
+            await render(
+                context,
+                chat_id,
+                message_id,
+                f"❌ User <code>{new_owner_id}</code> already owns another license (<code>{html.escape(existing_target_lic.key_preview)}</code>).",
+                [[InlineKeyboardButton("❌ Cancel", callback_data=f"lic_detail_{short}")]],
+            )
+            return
+
+        old_owner_id = rec.owner_id
+        rec.owner_id = new_owner_id
+        if not rec.redeemed_at:
+            rec.redeemed_at = _utcnow().isoformat()
+        rec.touch()
+        await _license_db.update(rec)
+
+        moved_accs = 0
+        if old_owner_id is not None and _session_manager:
+            all_accs = await _session_manager.database.all()
+            for phone, acc_rec in all_accs.items():
+                if acc_rec.owner_id == old_owner_id:
+                    def _move(r, target_oid=new_owner_id):
+                        r.owner_id = target_oid
+                    await _session_manager.database.mutate(phone, _move)
+                    moved_accs += 1
+
+        user_sessions.pop(user_id, None)
+        audit_logger.info(
+            "license_transferred key=%s old_owner=%s new_owner=%s moved_accs=%d by=%d",
+            rec.key_preview,
+            old_owner_id,
+            new_owner_id,
+            moved_accs,
+            user_id,
+        )
+
+        if old_owner_id and old_owner_id not in _config.admin_ids:
+            await _notify_license_event(
+                _session_manager.bot_app,
+                _config,
+                old_owner_id,
+                f"🔄 <b>License Transferred</b>\n\n"
+                f"Your license <code>{html.escape(rec.key_preview)}</code> has been transferred to another account by Admin.",
+            )
+        if new_owner_id not in _config.admin_ids:
+            await _notify_license_event(
+                _session_manager.bot_app,
+                _config,
+                new_owner_id,
+                f"🎉 <b>License Assigned</b>\n\n"
+                f"License <code>{html.escape(rec.key_preview)}</code> ({moved_accs} account(s)) has been transferred to your Telegram ID.\n"
+                f"Send /start to access the menu.",
+            )
+
+        await license_detail_view(
+            context,
+            chat_id,
+            message_id,
+            short,
+            banner=f"✅ Transferred to <code>{new_owner_id}</code> ({moved_accs} account(s) moved).\n\n",
+        )
+
+    elif step == "wait_broadcast_msg":
+        if not is_super_admin(user_id):
+            return
+        session["step"] = "confirm_broadcast"
+        session["broadcast_text"] = text
+        all_lics = await _license_db.all() if _license_db else {}
+        recipients = {
+            r.owner_id
+            for r in all_lics.values()
+            if r.owner_id is not None
+            and r.is_usable()
+            and r.owner_id not in _config.admin_ids
+        }
+        await render(
+            context,
+            chat_id,
+            message_id,
+            f"📢 <b>Broadcast Preview</b>\n"
+            f"Target active customers: <b>{len(recipients)}</b> user(s)\n\n"
+            f"<b>Message:</b>\n{text}\n\n"
+            f"Send this broadcast now?",
+            [
+                [
+                    InlineKeyboardButton("✅ Send Now", callback_data="broadcast_send"),
+                    InlineKeyboardButton("❌ Cancel", callback_data="menu"),
+                ]
+            ],
+        )
+
     elif step == "wait_password":
         client = session["client"]
         phone = session.get("phone")
@@ -3950,8 +4241,15 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async with user_lock:
       try:
+        saved_broadcast = (
+            user_sessions.get(user_id, {}).get("broadcast_text")
+            if data == "broadcast_send"
+            else None
+        )
         await reset_user_flow(context, user_id)
         user_sessions[user_id] = _new_session(chat_id, message_id)
+        if saved_broadcast:
+            user_sessions[user_id]["broadcast_text"] = saved_broadcast
 
         # ===== Session ops =====
         if _session_op is not None:
@@ -4206,6 +4504,21 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data == "list_acc":
             await list_accounts_view(context, chat_id, message_id, user_id, page=0)
 
+        elif data == "search_acc":
+            user_sessions[user_id]["step"] = "wait_search_acc"
+            prompt_hint = (
+                "phone number, customer name, or User ID"
+                if is_super_admin(user_id)
+                else "phone number"
+            )
+            await render(
+                context,
+                chat_id,
+                message_id,
+                f"🔍 Send the <b>{prompt_hint}</b> to search:",
+                [[InlineKeyboardButton("❌ Cancel", callback_data="list_acc")]],
+            )
+
         elif data.startswith("owner_accs_"):
             if not is_super_admin(user_id):
                 return
@@ -4281,22 +4594,77 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data == "reconnect_all":
             if not is_super_admin(user_id):
                 return
-            await render(
-                context,
-                chat_id,
-                message_id,
-                "🔄 Reconnecting all accounts in background...",
-            )
-            _session_manager.track(
-                asyncio.create_task(_session_manager.reconnect_all())
-            )
+            total_accs = len(await _session_manager.phones())
             await show_main_menu(context, chat_id, message_id, user_id)
+            status_msg = await context.bot.send_message(
+                chat_id,
+                f"🔄 <b>Reconnecting All Accounts</b>\n"
+                f"Processing <b>{total_accs}</b> account(s) in background...",
+                parse_mode=ParseMode.HTML,
+            )
+
+            async def _run_reconnect_and_report():
+                ok_c, fail_c, skip_c = await _session_manager.reconnect_all()
+                report_text = (
+                    f"✅ <b>Reconnect All Report</b>\n\n"
+                    f"• Connected : <b>{ok_c}</b>\n"
+                    f"• Failed    : <b>{fail_c}</b>\n"
+                    f"• Skipped   : <b>{skip_c}</b>"
+                )
+                with suppress(Exception):
+                    await status_msg.edit_text(
+                        report_text,
+                        parse_mode=ParseMode.HTML,
+                    )
+
+            _session_manager.track(asyncio.create_task(_run_reconnect_and_report()))
 
         elif data.startswith("sessions_"):
             phone = data[len("sessions_") :]
             if not await can_manage_account(user_id, phone):
                 return
             await sessions_view(context, chat_id, message_id, user_id, phone)
+
+        elif data.startswith("revokeallconfirm_"):
+            phone = data[len("revokeallconfirm_") :]
+            if not await can_manage_account(user_id, phone):
+                return
+            await render(
+                context,
+                chat_id,
+                message_id,
+                f"⚠️ <b>Logout All Untrusted Sessions?</b>\n\n"
+                f"Account: <code>{html.escape(phone)}</code>\n\n"
+                f"All sessions marked with 🔴 (not in your whitelist) will be <b>terminated immediately</b>.\n"
+                f"Your whitelisted sessions (🟢) and the bot session will remain active.",
+                [
+                    [
+                        InlineKeyboardButton(
+                            "✅ Yes, Logout All",
+                            callback_data=f"revokeall_{phone}",
+                        ),
+                        InlineKeyboardButton(
+                            "❌ Cancel", callback_data=f"sessions_{phone}"
+                        ),
+                    ]
+                ],
+            )
+
+        elif data.startswith("revokeall_"):
+            phone = data[len("revokeall_") :]
+            if not await can_manage_account(user_id, phone):
+                return
+            killed = await _session_manager.check_sessions(
+                phone, source="manual_revoke_all"
+            )
+            banner = (
+                f"✅ Terminated <b>{len(killed)}</b> untrusted session(s).\n\n"
+                if killed
+                else "ℹ️ No untrusted sessions found to terminate.\n\n"
+            )
+            await sessions_view(
+                context, chat_id, message_id, user_id, phone, banner=banner
+            )
 
         # ===== License dispatch =====
         elif data == "lic_my":
@@ -4496,6 +4864,104 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         )
                     ]
                 ],
+            )
+
+        elif data == "lic_search":
+            if not is_super_admin(user_id):
+                return
+            user_sessions[user_id]["step"] = "wait_search_lic"
+            await render(
+                context,
+                chat_id,
+                message_id,
+                "🔍 Send the <b>license key preview</b>, <b>customer name</b>, or <b>User ID</b> to search:",
+                [[InlineKeyboardButton("❌ Cancel", callback_data="lic_mgr")]],
+            )
+
+        elif data.startswith("lic_xfer_"):
+            if not is_super_admin(user_id):
+                return
+            short = data[len("lic_xfer_") :]
+            rec = await _license_db.find_by_short_hash(short)
+            if not rec:
+                await license_manager_view(context, chat_id, message_id)
+                return
+            user_sessions[user_id]["step"] = "wait_transfer_owner"
+            user_sessions[user_id]["lic_short"] = short
+            cur_owner = f"<code>{rec.owner_id}</code>" if rec.owner_id else "<i>None</i>"
+            await render(
+                context,
+                chat_id,
+                message_id,
+                f"🔄 <b>Transfer License Ownership</b>\n\n"
+                f"Key: <code>{html.escape(rec.key_preview)}</code>\n"
+                f"Current Owner: {cur_owner}\n\n"
+                f"Send the <b>new Telegram User ID</b> (numeric). All connected accounts under the current owner will also be transferred:",
+                [[InlineKeyboardButton("❌ Cancel", callback_data=f"lic_detail_{short}")]],
+            )
+
+        elif data == "broadcast_start":
+            if not is_super_admin(user_id):
+                return
+            user_sessions[user_id]["step"] = "wait_broadcast_msg"
+            await render(
+                context,
+                chat_id,
+                message_id,
+                "📢 <b>Broadcast to Customers</b>\n\n"
+                "Send the announcement message (HTML formatting supported):",
+                [[InlineKeyboardButton("❌ Cancel", callback_data="menu")]],
+            )
+
+        elif data == "broadcast_send":
+            if not is_super_admin(user_id):
+                return
+            sess = user_sessions.get(user_id, {})
+            b_text = sess.get("broadcast_text")
+            if not b_text:
+                await show_main_menu(context, chat_id, message_id, user_id)
+                return
+            user_sessions.pop(user_id, None)
+            all_lics = await _license_db.all() if _license_db else {}
+            recipients = sorted(
+                {
+                    r.owner_id
+                    for r in all_lics.values()
+                    if r.owner_id is not None
+                    and r.is_usable()
+                    and r.owner_id not in _config.admin_ids
+                }
+            )
+            await render(
+                context,
+                chat_id,
+                message_id,
+                f"⏳ Sending broadcast to <b>{len(recipients)}</b> user(s)...",
+            )
+            sent_ok = 0
+            sent_fail = 0
+            header_msg = f"📢 <b>Announcement</b>\n\n{b_text}"
+            for uid in recipients:
+                try:
+                    await context.bot.send_message(
+                        uid, header_msg, parse_mode=ParseMode.HTML
+                    )
+                    sent_ok += 1
+                except Exception:
+                    sent_fail += 1
+                await asyncio.sleep(0.05)
+
+            audit_logger.info(
+                "broadcast_sent by=%d ok=%d fail=%d", user_id, sent_ok, sent_fail
+            )
+            await render(
+                context,
+                chat_id,
+                message_id,
+                f"✅ <b>Broadcast Completed</b>\n\n"
+                f"• Delivered: <b>{sent_ok}</b>\n"
+                f"• Failed: <b>{sent_fail}</b>",
+                [[InlineKeyboardButton("🔙 Menu", callback_data="menu")]],
             )
 
         elif data.startswith("lic_quota_"):
